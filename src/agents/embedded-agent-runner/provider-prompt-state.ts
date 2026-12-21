@@ -63,6 +63,7 @@ type ProviderPromptSnapshot = {
 };
 
 export type ProviderPromptState = {
+  historyMedia?: "included" | "omit";
   persistentReasoning?: PersistentResponsesTurn;
   lastAttempt?: ProviderPromptSnapshot;
   lastRejected?: ProviderPromptSnapshot;

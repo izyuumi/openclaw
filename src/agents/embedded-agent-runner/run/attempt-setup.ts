@@ -54,6 +54,7 @@ import { resolveAttemptWorkspaceSandbox } from "../../workspace-sandbox.js";
 import { isCacheTtlEligibleProvider, readLastCacheTtlTimestamp } from "../cache-ttl.js";
 import { log } from "../logger.js";
 import { declarePromptHistoryRewrite } from "../prompt-cache-observability.js";
+import { getProviderPromptState } from "../provider-prompt-state.js";
 import type { ToolResultPromptProjectionState } from "../session-prompt-state.js";
 import {
   installContextEngineLoopHook,
@@ -465,7 +466,9 @@ export function installEmbeddedAttemptContextGuards(input: {
           ? { root: input.sandbox.workspaceDir, bridge: input.sandbox.fsBridge }
           : undefined,
       onCurrentTurnImageFailure: input.onCurrentTurnImageFailure,
+      onHistoryMediaPruned: () => declarePromptHistoryRewrite({ ...attempt, reason: "pruning" }),
       imageSessionKey: promptImageSessionKey(attempt),
+      promptState: getProviderPromptState(attempt.runId),
     });
     const modelContext = previousContextTransform
       ? await previousContextTransform.call(activeSession.agent, hydrated, signal)

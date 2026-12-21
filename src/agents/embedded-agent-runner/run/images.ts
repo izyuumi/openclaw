@@ -52,6 +52,8 @@ import {
 } from "../../tool-images.js";
 import { getAgentWorkspaceAccess } from "../../workspace-access.js";
 import { log } from "../logger.js";
+import type { ProviderPromptState } from "../provider-prompt-state.js";
+import { isPromptUserTurn, projectedHistoryImages, projectHistoryMedia } from "./history-media.js";
 import {
   mediaFactToImageRef,
   isOpenClawCliImageCachePath,
@@ -572,7 +574,9 @@ type PromptMediaOptions = {
   supportsNativeVideo?: boolean;
   signal?: AbortSignal;
   onCurrentTurnImageFailure?: (count: number) => void;
+  onHistoryMediaPruned?: () => void;
   imageSessionKey?: string;
+  promptState?: ProviderPromptState;
 };
 
 export function buildPromptImageFailureNotice(count: number): string {
@@ -675,15 +679,10 @@ async function materializePromptMediaMessages(
   options: PromptMediaOptions,
 ): Promise<AgentMessage[]> {
   let hydrated: AgentMessage[] | undefined;
+  const imageFacts = new Map<ImageContent, MediaFact>();
   const videoBudget = { remaining: MAX_VIDEO_BYTES };
   const audioBudget = { remaining: MAX_AUDIO_BYTES };
-  const activeUserIndex = messages.findLastIndex(
-    (message) =>
-      message.role === "user" &&
-      !message.runtimeContextCarrier &&
-      !message.runtimeContext &&
-      !message.operatorMessage,
-  );
+  const activeUserIndex = messages.findLastIndex(isPromptUserTurn);
   const newestFirst = options.provider && options.supportsNativeAudio;
   for (let offset = 0; offset < messages.length; offset++) {
     const index = newestFirst ? messages.length - 1 - offset : offset;
@@ -713,18 +712,32 @@ async function materializePromptMediaMessages(
       });
     const result = !options.model.input?.includes("image")
       ? { images: [], imageFactIndexes: [], failedMediaCount: 0 }
-      : options.imageSessionKey &&
-          (existingImages.length > 0 || resolvedMedia.some(isImageMediaFact))
-        ? await resolvePromptImageDecisions({
-            sessionKey: options.imageSessionKey,
-            message,
-            messageIndex: index,
-            media: resolvedMedia,
-            existingImages,
-            load,
-          })
-        : await load(resolvedMedia, existingImages);
+      : index < activeUserIndex && projectedHistoryImages in message
+        ? {
+            images: existingImages,
+            imageFactIndexes: readPersistedImageBlockFactIndexes(message) ?? [],
+            failedMediaCount: 0,
+          }
+        : options.imageSessionKey &&
+            (existingImages.length > 0 || resolvedMedia.some(isImageMediaFact))
+          ? await resolvePromptImageDecisions({
+              sessionKey: options.imageSessionKey,
+              message,
+              messageIndex: index,
+              media: resolvedMedia,
+              existingImages,
+              load,
+            })
+          : await load(resolvedMedia, existingImages);
     const { images, imageFactIndexes } = result;
+    if (index < activeUserIndex) {
+      images.forEach((image, i) => {
+        const factIndex = imageFactIndexes[i];
+        if (factIndex != null && resolvedMedia[factIndex]) {
+          imageFacts.set(image, resolvedMedia[factIndex]);
+        }
+      });
+    }
     const projectedContent = await (async (): Promise<ModelInputContent[]> => {
       const nativeAudio = resolvedMedia.some((fact) => fact.nativeAudio);
       const projected: ModelInputContent[] = content.filter(
@@ -823,7 +836,14 @@ async function materializePromptMediaMessages(
     }
     hydrated[index] = hydratedMessage;
   }
-  return hydrated ?? messages;
+  return projectHistoryMedia({
+    messages: hydrated ?? messages,
+    original: messages,
+    activeUserIndex,
+    imageFacts,
+    promptState: options.promptState,
+    onHistoryMediaPruned: options.onHistoryMediaPruned,
+  });
 }
 
 export async function hydratePromptMediaMessages(

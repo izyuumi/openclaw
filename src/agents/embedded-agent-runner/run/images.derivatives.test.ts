@@ -62,7 +62,7 @@ async function modelRequest(messages: AgentMessage[]) {
   return images(provider.messages);
 }
 
-it("resizes each managed history image once and sends its stored copy on every later request", async () => {
+it("resizes managed history images once and replays the same bounded set of stored copies", async () => {
   const inboundDir = path.join(stateDir, "media", "inbound");
   await fs.mkdir(inboundDir, { recursive: true });
   const history: AgentMessage[] = [];
@@ -92,7 +92,7 @@ it("resizes each managed history image once and sends its stored copy on every l
   }
 
   expect(imageWork).toEqual({ resizes: 120, decodeChecks: 0 });
-  expect(sent[0]).toHaveLength(120);
+  expect(sent[0]).toHaveLength(5);
   expect(sent[0]!.every((image) => image.mimeType === "image/jpeg")).toBe(true);
   for (const later of sent.slice(1)) {
     expect(later).toEqual(sent[0]);

@@ -105,12 +105,15 @@ Only `toolResult` messages are eligible; normal conversation text is left alone.
 
 ## Image history
 
-Image blocks and attachment references stay in retained conversation history as
-new turns arrive. Replacing an already-sent image with a cleanup marker changes
-the prompt prefix and discards the provider's cached context. Compaction and
-explicit history-window limits own removal of old image-bearing turns; there is
-no separate age-based image cleanup. The raw transcript keeps the original
-attachments for history viewers.
+The embedded runner sends up to eight images (8 MiB encoded in total) and
+64 KiB of inline file blocks from earlier user turns. When a limit is exceeded,
+it replaces older attachments of that kind with omission notes in batches so
+the prompt prefix stays stable between batches. These limits exclude the
+current turn. The transcript keeps the original attachments.
+
+If the provider rejects the request body as too large (HTTP 413), the runner
+first retries without images from the current tool results, if any. It can
+then retry once without images and file blocks from earlier user turns.
 
 ## Smart defaults
 

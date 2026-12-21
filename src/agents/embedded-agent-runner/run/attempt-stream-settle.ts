@@ -549,6 +549,7 @@ export async function prepareEmbeddedAttemptTransport(input: {
         supportsNativeAudio,
         supportsNativeVideo: providerInput?.includes("video"),
         imageSessionKey: promptImageSessionKey(attempt),
+        promptState: input.providerPromptState.state,
         workspaceDir: input.workspaceDir,
         agentWorkspaceDir: attempt.workspaceDir,
         workspaceOnly: input.workspaceOnly,

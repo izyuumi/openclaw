@@ -8,9 +8,11 @@ import type { ContextEngine } from "../../../context-engine/types.js";
 import { getAgentRunLifecycleGeneration } from "../../../infra/agent-run-registry.js";
 import { prepareSystemAgentRunAdmission } from "../../admitted-run-context.js";
 import { clearBoundaryMaintenance, isEngineCompactionDeclined } from "../../context-pressure.js";
+import { convertToLlm } from "../../sessions/messages.js";
 import { sessionManagerReadToolResultProjectionEntries } from "../../sessions/session-manager-view-types.js";
 import { SessionManager } from "../../sessions/session-manager.js";
 import { buildEmbeddedRunnerAssistant } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
+import { clearProviderPromptState, getProviderPromptState } from "../provider-prompt-state.js";
 import { makeAttemptResult } from "../run.overflow-compaction.fixture.js";
 import { createToolResultPromptProjectionState } from "../session-prompt-state.js";
 import {
@@ -21,6 +23,7 @@ import { createUsageAccumulator } from "../usage-accumulator.js";
 import { readCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
 import { createEmbeddedRunCompactionRuntime } from "./compaction-runtime.js";
 import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+import { hydratePromptMediaMessages, materializeProviderContext } from "./images.js";
 import {
   compactForEngineRequest,
   recoverEmbeddedRunOverflow,
@@ -120,6 +123,7 @@ async function withRecovery(
     };
     await check(input, sessionPromptState);
   } finally {
+    clearProviderPromptState(runId);
     admission.close();
   }
 }
@@ -407,6 +411,78 @@ describe("request body too large (#194854)", () => {
         expect(prepareCompactedTranscriptRetry).toHaveBeenCalledOnce();
         expect(compact).not.toHaveBeenCalled();
         expect(beforeRecoveryCompaction).not.toHaveBeenCalled();
+      });
+    },
+  );
+
+  it.each([0, 2])(
+    "retries once without user history attachments after %i tool images",
+    async (count) => {
+      const manager = SessionManager.inMemory(".");
+      const file = '<file name="notes.txt">saved text</file>';
+      await manager.appendMessageAsync({
+        ...makeUserMessage("", 0),
+        content: [{ type: "text", text: "before " + file }, ...(count ? [image] : [])],
+      });
+      if (count) {
+        await seedViewImage(manager, count);
+      } else {
+        await manager.appendMessageAsync({
+          ...makeUserMessage("", 1),
+          content: [{ type: "text", text: file }, image],
+        });
+      }
+      const runId = `history-retry-${count}`;
+      await withRecovery(manager, runId, async (input, promptState) => {
+        const compact = vi.fn(async () => ({
+          ok: true,
+          compacted: true,
+          result: { summary: "done", tokensBefore: 20_000, tokensAfter: 2_000 },
+        }));
+        input.contextEngine.compact = compact;
+        const recovery = {
+          ...input,
+          promptError: new Error("413 request entity too large"),
+          attempt: makeAttemptResult({ replayMetadata: replaySafe }),
+          requestModel: visionModel,
+          prepareCompactedTranscriptRetry: promptState.prepareCompactedTranscriptRetry,
+        };
+        const request = async () => {
+          const options = {
+            workspaceDir: ".",
+            model: visionModel,
+            promptState: getProviderPromptState(runId),
+          };
+          const replay = await hydratePromptMediaMessages(
+            manager.buildSessionContext().messages,
+            options,
+          );
+          const sent = await materializeProviderContext({
+            ...options,
+            context: { messages: convertToLlm(replay) },
+          });
+          return sent.messages.filter((message) => message.role === "user");
+        };
+        const original = await request();
+        if (count) {
+          expect(await recoverEmbeddedRunOverflow(recovery)).toEqual({ action: "retry" });
+          expect(JSON.stringify(sentToolResults(manager))).toContain("HTTP 413");
+          expect(await request()).toEqual(original);
+        }
+        expect(await recoverEmbeddedRunOverflow(recovery)).toEqual({ action: "retry" });
+        const reduced = await request();
+        expect(reduced[0]?.content).toEqual([
+          { type: "text", text: "before (file omitted: notes.txt)" },
+          ...(count ? [{ type: "text", text: expect.stringContaining("image omitted") }] : []),
+        ]);
+        expect(reduced[1]).toEqual(original[1]);
+        expect(compact).not.toHaveBeenCalled();
+        expect(await recoverEmbeddedRunOverflow(recovery)).toEqual({
+          action: count ? "none" : "retry",
+        });
+        expect(compact).toHaveBeenCalledTimes(count ? 0 : 1);
+        clearProviderPromptState(runId);
+        expect(await request()).toEqual(original);
       });
     },
   );

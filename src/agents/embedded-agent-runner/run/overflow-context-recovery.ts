@@ -40,6 +40,7 @@ import { sessionManagerReadToolResultProjectionEntries } from "../../sessions/se
 import { classifyCompactionReason, isBenignCompactionSkipResult } from "../compact-reasons.js";
 import { runContextEngineMaintenance } from "../context-engine-maintenance.js";
 import { log } from "../logger.js";
+import { declarePromptHistoryRewrite } from "../prompt-cache-observability.js";
 import {
   getProviderPromptState,
   markLastProviderPromptContextRejected,
@@ -437,16 +438,30 @@ async function recoverRequestTooLarge(
   ) {
     return undefined;
   }
-  if (input.state.requestTooLargeRecoveryAttempted) {
-    return false;
-  }
-  if (!input.requestModel?.input.includes("image")) {
-    return errorText;
+  const promptState = getProviderPromptState(input.runParams.runId);
+  const omitHistoryMedia = () => {
+    if (promptState.historyMedia !== "included") {
+      return input.state.requestTooLargeRecoveryAttempted ? false : errorText;
+    }
+    input.assertRecoveryActive();
+    promptState.historyMedia = "omit";
+    declarePromptHistoryRewrite({ ...input.runParams, reason: "pruning" });
+    const { provider, model } = input.modelSelection;
+    log.warn(
+      `[request-too-large] ${provider}/${model} rejected the request body (HTTP 413); omitted earlier user images and files`,
+    );
+    return true;
+  };
+  if (
+    input.state.requestTooLargeRecoveryAttempted ||
+    !input.requestModel?.input.includes("image")
+  ) {
+    return omitHistoryMedia();
   }
   input.assertRecoveryActive();
   const { sessionManager } = await input.prepareRecoverySession();
   if (!sessionManager) {
-    return errorText;
+    return omitHistoryMedia();
   }
   const messages = sessionManager
     .getBranch()
@@ -472,7 +487,7 @@ async function recoverRequestTooLarge(
   });
   const images = batch.reduce((sum, item) => sum + item.images, 0);
   if (turnStart < 0 || images === 0) {
-    return errorText;
+    return omitHistoryMedia();
   }
   input.state.requestTooLargeRecoveryAttempted = true;
   for (const { key, message, images: count } of batch) {

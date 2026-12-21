@@ -11,6 +11,7 @@ import { useAutoCleanupTempDirTracker } from "../../../../test/helpers/temp-dir.
 import { buildInboundMediaNoteProjection } from "../../../auto-reply/media-note.js";
 import { resolvePreferredOpenClawTmpDir } from "../../../infra/tmp-openclaw-dir.js";
 import type { UserMessage } from "../../../llm/types.js";
+import { renderFileContextBlock } from "../../../media/file-context.js";
 import * as mediaLocalRoots from "../../../media/local-roots.js";
 import {
   type MediaFact,
@@ -579,6 +580,183 @@ describe("detectAndLoadPromptImages", () => {
 });
 
 describe("hydratePromptMediaMessages", () => {
+  it("keeps the same image cutoff across hydration and provider replay", async () => {
+    const workspaceDir = await imageWorkspace({
+      "media/inbound/old.png": undefined,
+      "next.png": undefined,
+    });
+    setTestEnvValue("OPENCLAW_STATE_DIR", workspaceDir);
+    const imagePath = path.join(workspaceDir, "media/inbound/old.png");
+    const oldest = {
+      role: "user" as const,
+      timestamp: 0,
+      content: Array.from({ length: 4 }, gifImage),
+    };
+    const earlier = buildPersistedUserTurnMessage({
+      text: "compare",
+      timestamp: 1,
+      media: [{ path: imagePath }, { path: path.join(workspaceDir, "next.png") }],
+    });
+    const recent = {
+      role: "user" as const,
+      timestamp: 2,
+      content: Array.from({ length: 3 }, gifImage),
+    };
+    const current = { role: "user" as const, timestamp: 3, content: [pngImage(), gifImage()] };
+    const messages = [oldest, earlier, recent, current];
+    const original = structuredClone(messages);
+    const options = {
+      workspaceDir,
+      workspaceOnly: true,
+      imageSessionKey: workspaceDir,
+      model: { input: ["image"] },
+    };
+    const hydrated = await hydratePromptMediaMessages(messages, options);
+    const expected = [
+      { type: "text", text: "compare" },
+      { type: "text", text: "(image omitted: media://inbound/old.png)" },
+      pngImage(),
+    ];
+    expect(hydrated[1]).toMatchObject({ content: expected });
+    for (const history of [hydrated, messages]) {
+      const provider = await materializeProviderContext({
+        ...options,
+        context: { messages: convertToLlm(history) },
+      });
+      expect(provider.messages.slice(1)).toEqual([
+        { role: "user", timestamp: 1, content: expected },
+        recent,
+        current,
+      ]);
+    }
+    const retry = await hydratePromptMediaMessages(messages, {
+      ...options,
+      promptState: { historyMedia: "omit" },
+    });
+    const provider = await materializeProviderContext({
+      ...options,
+      context: { messages: convertToLlm(retry) },
+    });
+    expect(provider.messages[1]?.content).toEqual([
+      ...expected.slice(0, 2),
+      { type: "text", text: expect.stringContaining("next.png") },
+    ]);
+    expect(provider.messages[3]).toEqual(current);
+    expect(messages).toEqual(original);
+  });
+
+  it("keeps earlier image and file projections stable between budget steps", async () => {
+    const turns = Array.from({ length: 15 }, (_, timestamp) => ({
+      role: "user" as const,
+      timestamp,
+      content: [
+        { type: "text" as const, text: `<file name="notes.txt">${"x".repeat(8000)}</file>` },
+        gifImage(),
+      ],
+    }));
+    const onHistoryMediaPruned = vi.fn();
+    const project = (history: number) =>
+      hydratePromptMediaMessages(turns.slice(0, history + 1), {
+        workspaceDir: ".",
+        model: { input: ["text", "image"] },
+        onHistoryMediaPruned,
+      });
+    expect(await project(8)).toEqual(turns.slice(0, 9));
+    const first = await project(9);
+    expect(first.slice(5)).toEqual(turns.slice(5, 10));
+    for (let history = 10; history <= 13; history++) {
+      expect(await project(history)).toEqual([...first, ...turns.slice(10, history + 1)]);
+    }
+    expect(onHistoryMediaPruned).toHaveBeenCalledOnce();
+    const second = await project(14);
+    expect(onHistoryMediaPruned).toHaveBeenCalledTimes(2);
+    for (const message of second.slice(0, 10)) {
+      expect(message).toMatchObject({
+        content: [
+          { type: "text", text: "(file omitted: notes.txt)" },
+          { type: "text", text: expect.stringContaining("image omitted") },
+        ],
+      });
+    }
+    expect(second.slice(10)).toEqual(turns.slice(10));
+  });
+
+  it("uses original user markers for budgeting without copying them into provider messages", async () => {
+    const { workspaceDir, imagePath } = await pngFile();
+    const message = buildPersistedUserTurnMessage({
+      text: "context",
+      timestamp: 1,
+      media: [{ path: imagePath }],
+    });
+    const provider = await materializeProviderContext({
+      workspaceDir,
+      workspaceOnly: true,
+      promptState: { historyMedia: "omit" },
+      context: {
+        messages: [
+          { ...message, runtimeContext: {}, cacheCheckpoint: false, synthetic: true },
+          { ...message, operatorMessage: { turnScoped: true } },
+          { role: "user", content: "now", timestamp: 2 },
+        ],
+      },
+    });
+    const expected = {
+      role: "user",
+      timestamp: 1,
+      content: [{ type: "text", text: "context" }, pngImage()],
+    };
+    expect(provider.messages.slice(0, 2)).toEqual([expected, expected]);
+  });
+
+  it("counts encoded bytes and drops the whole older prefix even when a small image fits", async () => {
+    const large = { ...pngImage(), data: "A".repeat(4 * 1024 * 1024 + 4) };
+    const earlier = { role: "user" as const, content: [pngImage(), large, large], timestamp: 1 };
+    const current = { ...earlier, timestamp: 2 };
+    const result = await hydrate([earlier, current], ".");
+    expect(result[0]).toMatchObject({
+      content: [
+        { type: "text", text: expect.stringContaining("image omitted") },
+        { type: "text", text: expect.stringContaining("image omitted") },
+        large,
+      ],
+    });
+    expect(result[1]).toBe(current);
+  });
+
+  it("bounds rendered files newest first and leaves surrounding and incomplete text intact", async () => {
+    const file = (filename: string) =>
+      renderFileContextBlock({
+        filename,
+        mimeType: "application/pdf",
+        content: "文".repeat(12_000) + "<file nested></file>",
+      });
+    const prefix = 'literal <file and <filename> and <file name="unfinished"> keep this\n';
+    const earlier = {
+      role: "user" as const,
+      content: prefix + file("old.pdf") + " tail",
+      timestamp: 1,
+    };
+    const recent = {
+      role: "user" as const,
+      timestamp: 2,
+      content: [
+        { type: "text" as const, text: file("middle.pdf") + " between " + file("latest.pdf") },
+      ],
+    };
+    const current = { ...earlier, timestamp: 3 };
+    const messages = [earlier, recent, current];
+    const original = structuredClone(messages);
+    const hydrated = await hydrate(messages, ".");
+    expect(hydrated[0]).toMatchObject({ content: prefix + "(file omitted: old.pdf) tail" });
+    expect(hydrated[1]).toMatchObject({
+      content: [{ type: "text", text: "(file omitted: middle.pdf) between " + file("latest.pdf") }],
+    });
+    expect(hydrated[2]).toBe(current);
+    const provider = await materializeProviderContext({ workspaceDir: ".", context: { messages } });
+    expect(provider.messages).toEqual(hydrated);
+    expect(messages).toEqual(original);
+  });
+
   it("hydrates queued facts in attachment order without mutating cache-stable input", async () => {
     const mediaId = "queued.gif";
     const stateDir = await imageWorkspace({
